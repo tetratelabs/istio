@@ -586,6 +586,58 @@ func TestIngressUseWaypoint(t *testing.T) {
 	})
 }
 
+// TestWaypointDNSClustersWithoutEndpoints checks that a DNS or DNS_ROUND_ROBIN
+// ServiceEntry bound to a waypoint, whose workloadSelector matches no workloads,
+// does not crash istiod during CDS generation. Its inbound-vip clusters should be
+// omitted. When a WorkloadEntry provides endpoints, the clusters should be built
+// with the expected DNS cluster type.
+func TestWaypointDNSClustersWithoutEndpoints(t *testing.T) {
+	for _, resolution := range []struct {
+		name        string
+		clusterType clusterv3.Cluster_DiscoveryType
+	}{
+		{"DNS", clusterv3.Cluster_STRICT_DNS},
+		{"DNS_ROUND_ROBIN", clusterv3.Cluster_LOGICAL_DNS},
+	} {
+		for _, withEndpoints := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/endpoints=%t", resolution.name, withEndpoints), func(t *testing.T) {
+				serviceEntry := strings.Replace(appServiceEntry, "resolution: STATIC", "resolution: "+resolution.name, 1)
+				serviceEntry = strings.Replace(serviceEntry, "    protocol: HTTP", `    protocol: HTTP
+  - number: 443
+    name: tls
+    protocol: TLS
+  - number: 8080
+    name: auto
+    protocol: ""`, 1)
+				configs := []string{waypointGateway, waypointSvc, waypointInstance, serviceEntry}
+				if withEndpoints {
+					configs = append(configs, appWorkloadEntry)
+				}
+				d, proxy := setupWaypointTest(t, configs...)
+				clusters := xdstest.ExtractClusters(d.Clusters(proxy))
+				assert.Equal(t, clusters["main_internal"] != nil, true)
+				for _, port := range []struct {
+					number int
+					subset string
+				}{
+					{80, "http"},
+					{443, "tcp"},
+					{8080, "http"},
+					{8080, "tcp"},
+				} {
+					name := model.BuildSubsetKey(model.TrafficDirectionInboundVIP, port.subset, "app.com", port.number)
+					c := clusters[name]
+					assert.Equal(t, c != nil, withEndpoints, name)
+					if withEndpoints {
+						assert.Equal(t, c.GetType(), resolution.clusterType, name)
+						assert.Equal(t, len(c.GetLoadAssignment().GetEndpoints()) > 0, true, name)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestWaypointClusterWithDynamicDNS(t *testing.T) {
 	g := NewWithT(t)
 	dynamicDNSServiceEntry := `apiVersion: networking.istio.io/v1
@@ -1389,4 +1441,23 @@ spec:
 	assertSourceIPMatching(t, xdstest.ExtractListener("main_internal", listeners), true)
 	assertSourceIPMatching(t, xdstest.ExtractListener(model.VirtualInboundListenerName, listeners), false)
 	assertPeerIPFilterState(t, xdstest.ExtractListener("connect_terminate", listeners))
+}
+
+func TestWaypointConnectOriginateHasHTTP2Keepalive(t *testing.T) {
+	g := NewWithT(t)
+	d, p := setupWaypointTest(t, waypointGateway, waypointSvc, waypointInstance)
+
+	clusters := xdstest.ExtractClusters(d.Clusters(p))
+	c := clusters["connect_originate"]
+	g.Expect(c).NotTo(BeNil())
+
+	po := c.TypedExtensionProtocolOptions["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+	g.Expect(po).NotTo(BeNil())
+	var httpOptions upstream.HttpProtocolOptions
+	g.Expect(po.UnmarshalTo(&httpOptions)).To(Succeed())
+
+	keepalive := httpOptions.GetExplicitHttpConfig().GetHttp2ProtocolOptions().GetConnectionKeepalive()
+	g.Expect(keepalive).NotTo(BeNil(), "connect_originate must send HTTP/2 PINGs to detect dead peers")
+	g.Expect(keepalive.GetInterval().AsDuration()).To(Equal(10 * time.Second))
+	g.Expect(keepalive.GetTimeout().AsDuration()).To(Equal(20 * time.Second))
 }
