@@ -361,14 +361,39 @@ func TestServerSideLB(t *testing.T) {
 				for i, r := range result.Responses {
 					hostnames[i] = r.Hostname
 				}
-				unique := sets.SortedList(sets.New(hostnames...))
+				got := sets.New(hostnames...)
+				unique := sets.SortedList(got)
 				want := dst.WorkloadsOrFail(t)
 				wn := []string{}
 				for _, w := range want {
 					wn = append(wn, w.PodName())
 				}
-				if len(unique) != len(wn) {
-					return fmt.Errorf("excepted all destinations (%v), got: %v", wn, unique)
+				if !t.Settings().AmbientMultiNetwork {
+					if len(unique) != len(wn) {
+						return fmt.Errorf("expected all destinations (%v), got: %v", wn, unique)
+					}
+					return nil
+				}
+				// The east-west gateway picks a backend once per tunnel, and the waypoint reuses a few tunnels for
+				// all requests. A pod in a remote network may get no requests no matter how many we send.
+				srcNetwork := src.Config().Cluster.NetworkName()
+				wantNetworks := sets.New[string]()
+				gotNetworks := sets.New[string]()
+				var missingPods []string
+				for _, w := range want {
+					network := w.Cluster().NetworkName()
+					wantNetworks.Insert(network)
+					if got.Contains(w.PodName()) {
+						gotNetworks.Insert(network)
+					} else if network == srcNetwork {
+						missingPods = append(missingPods, w.PodName())
+					}
+				}
+				if len(missingPods) > 0 {
+					return fmt.Errorf("expected all destinations in the source network %v, missing %v, got: %v", srcNetwork, missingPods, unique)
+				}
+				if missing := wantNetworks.Difference(gotNetworks); !missing.IsEmpty() {
+					return fmt.Errorf("expected destinations in all networks, missing networks %v, got: %v", sets.SortedList(missing), unique)
 				}
 				return nil
 			}
@@ -1092,6 +1117,123 @@ spec:
 	})
 }
 
+// TestAuthorizationL4TrustDomain asserts trust domain restrictions on a destination enforced only by ztunnel.
+func TestAuthorizationL4TrustDomain(t *testing.T) {
+	framework.NewTest(t).Run(func(t framework.TestContext) {
+		skipIfGatewayAPIUnsupported(t)
+		applyDrainingWorkaround(t)
+		maybeSetupMultiCluster(t)
+		// The destination has neither a sidecar nor a waypoint, so only ztunnel can enforce the policies.
+		dst := apps.Captured
+
+		cases := []struct {
+			name  string
+			spec  string
+			check echo.Checker
+		}{
+			{
+				name:  "allow trust domain",
+				check: check.OK(),
+				spec: `
+  rules:
+  - from:
+    - source:
+        trustDomains: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "allow namespace except excluded trust domain",
+				check: CheckDeny,
+				spec: `
+  rules:
+  - from:
+    - source:
+        namespaces: ["{{.Namespace}}"]
+        notTrustDomains: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "deny namespace in other trust domains only",
+				check: check.OK(),
+				spec: `
+  action: DENY
+  rules:
+  - from:
+    - source:
+        namespaces: ["{{.Namespace}}"]
+        trustDomains: ["other.invalid"]
+`,
+			},
+			{
+				name:  "deny trust domain",
+				check: CheckDeny,
+				spec: `
+  action: DENY
+  rules:
+  - from:
+    - source:
+        trustDomains: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "deny trust domain condition",
+				check: CheckDeny,
+				spec: `
+  action: DENY
+  rules:
+  - when:
+    - key: source.trustDomain
+      values: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "deny other trust domains",
+				check: CheckDeny,
+				spec: `
+  action: DENY
+  rules:
+  - from:
+    - source:
+        notTrustDomains: ["other.invalid"]
+`,
+			},
+		}
+
+		for _, src := range apps.WorkloadAddressedWaypoint {
+			t.NewSubTest(src.Config().Cluster.StableName()).Run(func(t framework.TestContext) {
+				for _, tc := range cases {
+					t.NewSubTest(tc.name).Run(func(t framework.TestContext) {
+						t.ConfigIstio().Eval(apps.Namespace.Name(), map[string]string{
+							"Destination": dst.Config().Service,
+							"Namespace":   apps.Namespace.Name(),
+							"TrustDomain": util.GetTrustDomain(src.Config().Cluster, i.Settings().SystemNamespace),
+						}, `
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: policy-trust-domain
+spec:
+  selector:
+    matchLabels:
+      app: "{{ .Destination }}"
+`+tc.spec).ApplyOrFail(t)
+						// Without the policy the allow case passes too, so wait for it to be pushed.
+						time.Sleep(2 * time.Second)
+						src.CallOrFail(t, echo.CallOptions{
+							To:                      dst,
+							Port:                    echo.Port{Name: "tcp"},
+							Scheme:                  scheme.TCP,
+							Count:                   5,
+							Check:                   tc.check,
+							NewConnectionPerRequest: true,
+						})
+					})
+				}
+			})
+		}
+	})
+}
+
 func TestAuthorizationServiceAttached(t *testing.T) {
 	framework.NewTest(t).Run(func(t framework.TestContext) {
 		skipIfGatewayAPIUnsupported(t)
@@ -1360,8 +1502,14 @@ func TestAuthorizationWaypointDefaultDeny(t *testing.T) {
 				return
 			}
 
-			if t.Settings().AmbientMultiNetwork && src.Config().Cluster != dst.Config().Cluster {
-				t.Skip("skipping cross-cluster test")
+			if t.Settings().AmbientMultiNetwork && src.Config().Cluster != dst.Config().Cluster &&
+				!dst.Config().HasServiceAddressedWaypointProxy() {
+				// Only the service-addressed waypoint is reachable cross-network here: its service and
+				// waypoint proxy are labeled global by maybeSetupMultiCluster, so east-west routing
+				// reaches it. Traffic to a workload-addressed waypoint on a remote network does not work,
+				// and non-waypoint destinations have no cross-cluster L7 policy to enforce,
+				// so only the service-addressed waypoint path is exercised cross-cluster.
+				t.Skip("cross-cluster is only supported through the service-addressed waypoint")
 			}
 
 			opt.NewConnectionPerRequest = true
@@ -1440,8 +1588,14 @@ func TestAuthorizationL7(t *testing.T) {
 				return
 			}
 
-			if t.Settings().AmbientMultiNetwork && src.Config().Cluster != dst.Config().Cluster {
-				t.Skip("skipping cross-cluster test")
+			if t.Settings().AmbientMultiNetwork && src.Config().Cluster != dst.Config().Cluster &&
+				!dst.Config().HasServiceAddressedWaypointProxy() {
+				// Only the service-addressed waypoint is reachable cross-network here: its service and
+				// waypoint proxy are labeled global by maybeSetupMultiCluster, so east-west routing
+				// reaches it. Traffic to a workload-addressed waypoint on a remote network does not work,
+				// and non-waypoint destinations have no cross-cluster L7 policy to enforce,
+				// so only the service-addressed waypoint path is exercised cross-cluster.
+				t.Skip("cross-cluster is only supported through the service-addressed waypoint")
 			}
 
 			// Ensure we don't get stuck on old connections with old RBAC rules. This causes 45s test times
@@ -1666,10 +1820,6 @@ func TestL7JWT(t *testing.T) {
 				// Ensure we don't get stuck on old connections with old RBAC rules. This causes 45s test times
 				// due to draining.
 				opt.NewConnectionPerRequest = true
-
-				if t.Settings().AmbientMultiNetwork && src.Config().Cluster != dst.Config().Cluster {
-					t.Skip("skipping cross-cluster test")
-				}
 
 				switch {
 				case dst.Config().HasWorkloadAddressedWaypointProxy() && !dst.Config().HasServiceAddressedWaypointProxy():
@@ -3158,6 +3308,78 @@ spec:
 					InsecureSkipVerify: true,
 					ServerName:         sni,
 				},
+				Count:                   20,
+				Timeout:                 time.Second * 30,
+				NewConnectionPerRequest: true,
+				Check:                   check.And(check.OK(), check.ReachedTargetClusters(t)),
+				To:                      dst,
+				Retry: echo.Retry{
+					Options: []retry.Option{retry.Timeout(2 * time.Minute), retry.Delay(time.Second)},
+				},
+			})
+		})
+	})
+}
+
+// TestIngressL7CrossCluster covers steady-state cross-cluster (cross-network)
+// L7 ingress and validates that traffic is load-balanced across all clusters
+// when every cluster has healthy endpoints.
+func TestIngressL7CrossCluster(t *testing.T) {
+	framework.NewTest(t).Run(func(t framework.TestContext) {
+		dst := apps.Captured
+		t.ConfigIstio().Eval(apps.Namespace.Name(), map[string]string{
+			"Destination": dst.Config().Service,
+		}, `apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: gateway
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+  - port:
+      number: 80
+      name: http
+      protocol: HTTP
+    hosts: ["*"]
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: route
+spec:
+  gateways:
+  - gateway
+  hosts:
+  - "*"
+  http:
+  - route:
+    - destination:
+        host: "{{.Destination}}"
+`).ApplyOrFail(t)
+		istio.DefaultIngressOrFail(t, t).CallOrFail(t, echo.CallOptions{
+			Port:    echo.Port{Protocol: protocol.HTTP, ServicePort: 80},
+			Scheme:  scheme.HTTP,
+			Count:   5,
+			Timeout: time.Second * 2,
+			Check:   check.OK(),
+			To:      dst,
+		})
+
+		t.NewSubTest("cross-cluster").Run(func(t framework.TestContext) {
+			if !t.Settings().AmbientMultiNetwork {
+				t.Skip("this test is ambient multi-network specific")
+			}
+			labelServiceGlobal(t, dst.Config().Service, t.AllClusters()...)
+			t.Cleanup(func() {
+				unlabelServiceGlobal(t, dst.Config().Service, t.AllClusters()...)
+			})
+			// Allow istiod to debounce and push updated endpoints with double-HBONE resources to the ingress gateway.
+			time.Sleep(2 * features.DebounceAfter)
+
+			istio.DefaultIngressOrFail(t, t).CallOrFail(t, echo.CallOptions{
+				Port:                    echo.Port{Protocol: protocol.HTTP, ServicePort: 80},
+				Scheme:                  scheme.HTTP,
 				Count:                   20,
 				Timeout:                 time.Second * 30,
 				NewConnectionPerRequest: true,
