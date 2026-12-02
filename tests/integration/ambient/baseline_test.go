@@ -360,14 +360,39 @@ func TestServerSideLB(t *testing.T) {
 				for i, r := range result.Responses {
 					hostnames[i] = r.Hostname
 				}
-				unique := sets.SortedList(sets.New(hostnames...))
+				got := sets.New(hostnames...)
+				unique := sets.SortedList(got)
 				want := dst.WorkloadsOrFail(t)
 				wn := []string{}
 				for _, w := range want {
 					wn = append(wn, w.PodName())
 				}
-				if len(unique) != len(wn) {
-					return fmt.Errorf("excepted all destinations (%v), got: %v", wn, unique)
+				if !t.Settings().AmbientMultiNetwork {
+					if len(unique) != len(wn) {
+						return fmt.Errorf("expected all destinations (%v), got: %v", wn, unique)
+					}
+					return nil
+				}
+				// The east-west gateway picks a backend once per tunnel, and the waypoint reuses a few tunnels for
+				// all requests. A pod in a remote network may get no requests no matter how many we send.
+				srcNetwork := src.Config().Cluster.NetworkName()
+				wantNetworks := sets.New[string]()
+				gotNetworks := sets.New[string]()
+				var missingPods []string
+				for _, w := range want {
+					network := w.Cluster().NetworkName()
+					wantNetworks.Insert(network)
+					if got.Contains(w.PodName()) {
+						gotNetworks.Insert(network)
+					} else if network == srcNetwork {
+						missingPods = append(missingPods, w.PodName())
+					}
+				}
+				if len(missingPods) > 0 {
+					return fmt.Errorf("expected all destinations in the source network %v, missing %v, got: %v", srcNetwork, missingPods, unique)
+				}
+				if missing := wantNetworks.Difference(gotNetworks); !missing.IsEmpty() {
+					return fmt.Errorf("expected destinations in all networks, missing networks %v, got: %v", sets.SortedList(missing), unique)
 				}
 				return nil
 			}
@@ -1081,6 +1106,123 @@ spec:
 				})
 			}
 		})
+	})
+}
+
+// TestAuthorizationL4TrustDomain asserts trust domain restrictions on a destination enforced only by ztunnel.
+func TestAuthorizationL4TrustDomain(t *testing.T) {
+	framework.NewTest(t).Run(func(t framework.TestContext) {
+		skipIfGatewayAPIUnsupported(t)
+		applyDrainingWorkaround(t)
+		maybeSetupMultiCluster(t)
+		// The destination has neither a sidecar nor a waypoint, so only ztunnel can enforce the policies.
+		dst := apps.Captured
+
+		cases := []struct {
+			name  string
+			spec  string
+			check echo.Checker
+		}{
+			{
+				name:  "allow trust domain",
+				check: check.OK(),
+				spec: `
+  rules:
+  - from:
+    - source:
+        trustDomains: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "allow namespace except excluded trust domain",
+				check: CheckDeny,
+				spec: `
+  rules:
+  - from:
+    - source:
+        namespaces: ["{{.Namespace}}"]
+        notTrustDomains: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "deny namespace in other trust domains only",
+				check: check.OK(),
+				spec: `
+  action: DENY
+  rules:
+  - from:
+    - source:
+        namespaces: ["{{.Namespace}}"]
+        trustDomains: ["other.invalid"]
+`,
+			},
+			{
+				name:  "deny trust domain",
+				check: CheckDeny,
+				spec: `
+  action: DENY
+  rules:
+  - from:
+    - source:
+        trustDomains: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "deny trust domain condition",
+				check: CheckDeny,
+				spec: `
+  action: DENY
+  rules:
+  - when:
+    - key: source.trustDomain
+      values: ["{{.TrustDomain}}"]
+`,
+			},
+			{
+				name:  "deny other trust domains",
+				check: CheckDeny,
+				spec: `
+  action: DENY
+  rules:
+  - from:
+    - source:
+        notTrustDomains: ["other.invalid"]
+`,
+			},
+		}
+
+		for _, src := range apps.WorkloadAddressedWaypoint {
+			t.NewSubTest(src.Config().Cluster.StableName()).Run(func(t framework.TestContext) {
+				for _, tc := range cases {
+					t.NewSubTest(tc.name).Run(func(t framework.TestContext) {
+						t.ConfigIstio().Eval(apps.Namespace.Name(), map[string]string{
+							"Destination": dst.Config().Service,
+							"Namespace":   apps.Namespace.Name(),
+							"TrustDomain": util.GetTrustDomain(src.Config().Cluster, i.Settings().SystemNamespace),
+						}, `
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: policy-trust-domain
+spec:
+  selector:
+    matchLabels:
+      app: "{{ .Destination }}"
+`+tc.spec).ApplyOrFail(t)
+						// Without the policy the allow case passes too, so wait for it to be pushed.
+						time.Sleep(2 * time.Second)
+						src.CallOrFail(t, echo.CallOptions{
+							To:                      dst,
+							Port:                    echo.Port{Name: "tcp"},
+							Scheme:                  scheme.TCP,
+							Count:                   5,
+							Check:                   tc.check,
+							NewConnectionPerRequest: true,
+						})
+					})
+				}
+			})
+		}
 	})
 }
 
@@ -2917,12 +3059,7 @@ func runAllTests(t framework.TestContext, f func(t framework.TestContext, src ec
 	runTestContextForCalls(t, allCalls, f)
 }
 
-func runTestContextForCalls(
-	t framework.TestContext,
-	callOptions []echo.CallOptions,
-	f func(t framework.TestContext, src echo.Instance, dst echo.Target, opt echo.CallOptions),
-) {
-	svcs := apps.All
+func maybeSetupMultiCluster(t framework.TestContext) {
 	if t.Settings().AmbientMultiNetwork {
 		// all meshed services need to be labeled as global for the reachability tests.
 		for _, app := range apps.Mesh {
@@ -2957,7 +3094,15 @@ func runTestContextForCalls(
 		// to account for this issue.
 		time.Sleep(2 * features.DebounceAfter)
 	}
-	for _, src := range svcs {
+}
+
+func runTestContextForCalls(
+	t framework.TestContext,
+	callOptions []echo.CallOptions,
+	f func(t framework.TestContext, src echo.Instance, dst echo.Target, opt echo.CallOptions),
+) {
+	maybeSetupMultiCluster(t)
+	for _, src := range apps.All {
 		t.NewSubTestf("from %v %v", src.Config().Cluster.Name(), src.Config().Service).Run(func(t framework.TestContext) {
 			for _, dst := range getAllInstancesByServiceName() {
 				t.NewSubTestf("to all %v", dst.Config().Service).Run(func(t framework.TestContext) {

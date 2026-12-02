@@ -49,8 +49,8 @@ endif
 export VERSION
 
 # Base version of Istio image to use
-BASE_VERSION ?= 1.30-2026-11-04T19-02-08
-ISTIO_BASE_REGISTRY ?= gcr.io/istio-release
+BASE_VERSION ?= 1.30-2026-11-27T19-01-25
+ISTIO_BASE_REGISTRY ?= docker.io/istio
 
 export GO111MODULE ?= on
 export GOPROXY ?= https://proxy.golang.org
