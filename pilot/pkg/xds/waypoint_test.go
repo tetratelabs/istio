@@ -15,6 +15,7 @@
 package xds_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
