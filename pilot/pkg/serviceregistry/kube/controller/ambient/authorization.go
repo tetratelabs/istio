@@ -23,6 +23,7 @@ import (
 	"istio.io/api/security/v1beta1"
 	securityclient "istio.io/client-go/pkg/apis/security/v1"
 	"istio.io/istio/pilot/pkg/model"
+	"istio.io/istio/pilot/pkg/security/trustdomain"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/log"
 	"istio.io/istio/pkg/maps"
@@ -392,7 +393,11 @@ func convertPeerAuthentication(rootNamespace string, cfg, nsCfg, rootCfg *securi
 	return opol
 }
 
-func convertAuthorizationPolicy(rootns string, obj *securityclient.AuthorizationPolicy) (*security.Authorization, *model.StatusMessage) {
+func convertAuthorizationPolicy(
+	rootns string,
+	tdBundle trustdomain.Bundle,
+	obj *securityclient.AuthorizationPolicy,
+) (*security.Authorization, *model.StatusMessage) {
 	pol := &obj.Spec
 
 	polTargetRef := model.GetTargetRefs(pol)
@@ -436,7 +441,7 @@ func convertAuthorizationPolicy(rootns string, obj *securityclient.Authorization
 		if rule == nil {
 			continue
 		}
-		rules, foundL7 := handleRule(action, rule, obj.Namespace)
+		rules, foundL7 := handleRule(action, rule, obj.Namespace, tdBundle)
 		if rules != nil {
 			rg := &security.Group{
 				Rules: rules,
@@ -511,7 +516,12 @@ func httpSources(s *v1beta1.Source) []string {
 	return foundUnsupportedSources
 }
 
-func handleRule(action security.Action, rule *v1beta1.Rule, ruleNamespace string) ([]*security.Rules, []string) {
+func handleRule(
+	action security.Action,
+	rule *v1beta1.Rule,
+	ruleNamespace string,
+	tdBundle trustdomain.Bundle,
+) ([]*security.Rules, []string) {
 	l7RuleFound := false
 	httpMatch := sets.New[string]()
 	toMatches := []*security.Match{}
@@ -543,8 +553,8 @@ func handleRule(action security.Action, rule *v1beta1.Rule, ruleNamespace string
 			NotNamespaces:      stringToMatch(op.GetNotNamespaces()),
 			ServiceAccounts:    stringToServiceAccountMatch(op.GetServiceAccounts(), ruleNamespace),
 			NotServiceAccounts: stringToServiceAccountMatch(op.GetNotServiceAccounts(), ruleNamespace),
-			Principals:         stringToMatch(op.GetPrincipals()),
-			NotPrincipals:      stringToMatch(op.GetNotPrincipals()),
+			Principals:         stringToMatch(tdBundle.ReplaceTrustDomainAliases(op.GetPrincipals())),
+			NotPrincipals:      stringToMatch(tdBundle.ReplaceTrustDomainAliases(op.GetNotPrincipals())),
 		}
 		fromMatches = append(fromMatches, match)
 	}
@@ -567,13 +577,13 @@ func handleRule(action security.Action, rule *v1beta1.Rule, ruleNamespace string
 		}
 		positiveMatch := &security.Match{
 			Namespaces:       whenMatch("source.namespace", when, false, stringToMatch),
-			Principals:       whenMatch("source.principal", when, false, stringToMatch),
+			Principals:       whenMatch("source.principal", when, false, aliasedPrincipals(tdBundle)),
 			SourceIps:        whenMatch("source.ip", when, false, stringToIP),
 			DestinationPorts: whenMatch("destination.port", when, false, stringToPort),
 			DestinationIps:   whenMatch("destination.ip", when, false, stringToIP),
 
 			NotNamespaces:       whenMatch("source.namespace", when, true, stringToMatch),
-			NotPrincipals:       whenMatch("source.principal", when, true, stringToMatch),
+			NotPrincipals:       whenMatch("source.principal", when, true, aliasedPrincipals(tdBundle)),
 			NotSourceIps:        whenMatch("source.ip", when, true, stringToIP),
 			NotDestinationPorts: whenMatch("destination.port", when, true, stringToPort),
 			NotDestinationIps:   whenMatch("destination.ip", when, true, stringToIP),
@@ -605,6 +615,14 @@ func whenMatch[T any](s string, when *v1beta1.Condition, invert bool, f func(v [
 		return f(when.NotValues)
 	}
 	return f(when.Values)
+}
+
+// aliasedPrincipals converts principals to matches after expanding the mesh trust domain and its aliases,
+// matching what sidecars and waypoints do (see authz model MigrateTrustDomain).
+func aliasedPrincipals(tdBundle trustdomain.Bundle) func([]string) []*security.StringMatch {
+	return func(v []string) []*security.StringMatch {
+		return stringToMatch(tdBundle.ReplaceTrustDomainAliases(v))
+	}
 }
 
 func stringToMatch(rules []string) []*security.StringMatch {

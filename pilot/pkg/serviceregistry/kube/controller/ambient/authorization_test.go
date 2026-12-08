@@ -32,6 +32,7 @@ import (
 	networkingclient "istio.io/client-go/pkg/apis/networking/v1"
 	securityclient "istio.io/client-go/pkg/apis/security/v1"
 	"istio.io/istio/pilot/pkg/model"
+	"istio.io/istio/pilot/pkg/security/trustdomain"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/mesh"
 	"istio.io/istio/pkg/config/mesh/meshwatcher"
@@ -44,6 +45,7 @@ import (
 	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/test/util/retry"
 	"istio.io/istio/pkg/workloadapi"
+	"istio.io/istio/pkg/workloadapi/security"
 )
 
 const (
@@ -213,7 +215,7 @@ func TestConvertAuthorizationPolicyStatus(t *testing.T) {
 
 	for _, test := range testCases {
 		t.Run(test.name, func(t *testing.T) {
-			_, outStatusMessage := convertAuthorizationPolicy(rootns, test.inputAuthzPol)
+			_, outStatusMessage := convertAuthorizationPolicy(rootns, trustdomain.NewBundle(constants.DefaultClusterLocalDomain, nil), test.inputAuthzPol)
 			assert.Equal(t, test.expectStatusMessage, outStatusMessage)
 		})
 	}
@@ -1252,10 +1254,103 @@ func TestConvertAuthorizationPolicyNilEntries(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, gotStatus := convertAuthorizationPolicy(rootns, policy(tc.rules...))
-			want, wantStatus := convertAuthorizationPolicy(rootns, policy(tc.want...))
+			got, gotStatus := convertAuthorizationPolicy(rootns, trustdomain.NewBundle(constants.DefaultClusterLocalDomain, nil), policy(tc.rules...))
+			want, wantStatus := convertAuthorizationPolicy(rootns, trustdomain.NewBundle(constants.DefaultClusterLocalDomain, nil), policy(tc.want...))
 			assert.Equal(t, got, want)
 			assert.Equal(t, gotStatus, wantStatus)
 		})
+	}
+}
+
+func TestConvertAuthorizationPolicyTrustDomainAliases(t *testing.T) {
+	policy := func(action v1beta1.AuthorizationPolicy_Action, rules ...*v1beta1.Rule) *securityclient.AuthorizationPolicy {
+		return &securityclient.AuthorizationPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"},
+			Spec:       v1beta1.AuthorizationPolicy{Action: action, Rules: rules},
+		}
+	}
+	from := func(s *v1beta1.Source) *v1beta1.Rule {
+		return &v1beta1.Rule{From: []*v1beta1.Rule_From{{Source: s}}}
+	}
+	when := func(c *v1beta1.Condition) *v1beta1.Rule {
+		return &v1beta1.Rule{When: []*v1beta1.Condition{c}}
+	}
+	exact := func(s string) *security.StringMatch {
+		return &security.StringMatch{MatchType: &security.StringMatch_Exact{Exact: s}}
+	}
+	noAliases := trustdomain.NewBundle("cluster.local", nil)
+	aliases := trustdomain.NewBundle("new.td", []string{"old.td"})
+	both := []*security.StringMatch{exact("new.td/ns/foo/sa/bar"), exact("old.td/ns/foo/sa/bar")}
+
+	// principalsOf returns the Principals and NotPrincipals of the only match of the converted policy.
+	principalsOf := func(t *testing.T, bundle trustdomain.Bundle, pol *securityclient.AuthorizationPolicy) ([]*security.StringMatch, []*security.StringMatch) {
+		t.Helper()
+		got, status := convertAuthorizationPolicy(rootns, bundle, pol)
+		assert.Equal(t, status, nil)
+		assert.Equal(t, len(got.GetGroups()), 1)
+		assert.Equal(t, len(got.GetGroups()[0].GetRules()), 1)
+		assert.Equal(t, len(got.GetGroups()[0].GetRules()[0].GetMatches()), 1)
+		m := got.GetGroups()[0].GetRules()[0].GetMatches()[0]
+		return m.GetPrincipals(), m.GetNotPrincipals()
+	}
+
+	testCases := []struct {
+		name              string
+		bundle            trustdomain.Bundle
+		rule              *v1beta1.Rule
+		wantPrincipals    []*security.StringMatch
+		wantNotPrincipals []*security.StringMatch
+	}{
+		{
+			name:           "no aliases keeps principals unchanged",
+			bundle:         noAliases,
+			rule:           from(&v1beta1.Source{Principals: []string{"cluster.local/ns/foo/sa/bar"}}),
+			wantPrincipals: []*security.StringMatch{exact("cluster.local/ns/foo/sa/bar")},
+		},
+		{
+			name:           "foreign trust domain is kept as is",
+			bundle:         aliases,
+			rule:           from(&v1beta1.Source{Principals: []string{"other.td/ns/foo/sa/bar"}}),
+			wantPrincipals: []*security.StringMatch{exact("other.td/ns/foo/sa/bar")},
+		},
+		{
+			name:           "principals expand aliases",
+			bundle:         aliases,
+			rule:           from(&v1beta1.Source{Principals: []string{"old.td/ns/foo/sa/bar"}}),
+			wantPrincipals: both,
+		},
+		{
+			name:              "notPrincipals expand aliases",
+			bundle:            aliases,
+			rule:              from(&v1beta1.Source{NotPrincipals: []string{"new.td/ns/foo/sa/bar"}}),
+			wantNotPrincipals: both,
+		},
+		{
+			name:           "cluster.local points to the mesh trust domain and its aliases",
+			bundle:         aliases,
+			rule:           from(&v1beta1.Source{Principals: []string{"cluster.local/ns/foo/sa/bar"}}),
+			wantPrincipals: both,
+		},
+		{
+			name:           "source.principal values expand aliases",
+			bundle:         aliases,
+			rule:           when(&v1beta1.Condition{Key: "source.principal", Values: []string{"old.td/ns/foo/sa/bar"}}),
+			wantPrincipals: both,
+		},
+		{
+			name:              "source.principal notValues expand aliases",
+			bundle:            aliases,
+			rule:              when(&v1beta1.Condition{Key: "source.principal", NotValues: []string{"old.td/ns/foo/sa/bar"}}),
+			wantNotPrincipals: both,
+		},
+	}
+	for _, tc := range testCases {
+		for _, action := range []v1beta1.AuthorizationPolicy_Action{v1beta1.AuthorizationPolicy_ALLOW, v1beta1.AuthorizationPolicy_DENY} {
+			t.Run(tc.name+"/"+action.String(), func(t *testing.T) {
+				gotPrincipals, gotNotPrincipals := principalsOf(t, tc.bundle, policy(action, tc.rule))
+				assert.Equal(t, gotPrincipals, tc.wantPrincipals)
+				assert.Equal(t, gotNotPrincipals, tc.wantNotPrincipals)
+			})
+		}
 	}
 }
