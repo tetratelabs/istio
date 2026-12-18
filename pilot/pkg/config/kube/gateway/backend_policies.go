@@ -144,17 +144,17 @@ func DestinationRuleCollection(
 	opts krt.OptionsBuilder,
 ) krt.Collection[config.Config] {
 	trafficPolicyStatus, backendTrafficPolicies := BackendTrafficPolicyCollection(trafficPolicies, references, domainSuffix, opts)
-	status.RegisterStatus(c.status, trafficPolicyStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, trafficPolicyStatus, GetStatus)
 
 	// TODO: BackendTrafficPolicy should also probably use ancestorCollection. However, its still up for debate in the
 	// Gateway API community if having the Gateway as an ancestor ref is required or not; we would prefer it to not be if possible.
 	// Until conformance requires it, for now we skip it.
 	ancestorCollection := ancestors.AsCollection(append(opts.WithName("AncestorBackend"), TypedNamespacedNameIndexCollectionFunc)...)
 	tlsPolicyStatus, backendTLSPolicies := BackendTLSPolicyCollection(tlsPolicies, ancestorCollection, references, domainSuffix, opts)
-	status.RegisterStatus(c.status, tlsPolicyStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, tlsPolicyStatus, GetStatus)
 
 	backendResourceStatus, backendResourcePolicies := BackendResourcePolicyCollection(backends, ancestorCollection, references, opts)
-	status.RegisterStatus(c.status, backendResourceStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, backendResourceStatus, GetStatus)
 
 	// We need to merge these by hostname into a single DR
 	allPolicies := krt.JoinCollection(
@@ -421,17 +421,9 @@ func backendResourceTLSSettings(
 	}
 
 	tls := &networking.ClientTLSSettings{
-		Mode: mode,
-		Sni:  string(validation.Hostname),
-		SubjectAltNames: slices.MapFilter(validation.SubjectAltNames, func(e gw.SubjectAltName) *string {
-			switch e.Type {
-			case gw.HostnameSubjectAltNameType:
-				return new(string(e.Hostname))
-			case gw.URISubjectAltNameType:
-				return new(string(e.URI))
-			}
-			return nil
-		}),
+		Mode:            mode,
+		Sni:             string(validation.Hostname),
+		SubjectAltNames: backendTLSSubjectAltNames(validation),
 	}
 	if tls.Sni == "" {
 		// XBackend's validation field is optional, so Hostname may be unset.
@@ -440,6 +432,28 @@ func backendResourceTLSSettings(
 	tls.CredentialName = getBackendTLSCredentialName(ctx, validation, i.Namespace, conds, references)
 
 	return tls
+}
+
+// backendTLSSubjectAltNames returns the names the backend certificate must match. Gateway API authenticates the
+// backend against Hostname unless SubjectAltNames are set, in which case Hostname is only used as SNI.
+func backendTLSSubjectAltNames(validation gw.BackendTLSPolicyValidation) []string {
+	if features.EnableGatewayAPITLSHostnameValidation {
+		if len(validation.SubjectAltNames) == 0 {
+			if validation.Hostname == "" {
+				return nil
+			}
+			return []string{string(validation.Hostname)}
+		}
+	}
+	return slices.MapFilter(validation.SubjectAltNames, func(e gw.SubjectAltName) *string {
+		switch e.Type {
+		case gw.HostnameSubjectAltNameType:
+			return ptr.Of(string(e.Hostname))
+		case gw.URISubjectAltNameType:
+			return ptr.Of(string(e.URI))
+		}
+		return nil
+	})
 }
 
 // setBackendAncestorStatus mirrors setAncestorStatus.
@@ -539,15 +553,7 @@ func BackendTLSPolicyCollection(
 			},
 		}
 		tls.Sni = string(s.Validation.Hostname)
-		tls.SubjectAltNames = slices.MapFilter(s.Validation.SubjectAltNames, func(e gw.SubjectAltName) *string {
-			switch e.Type {
-			case gw.HostnameSubjectAltNameType:
-				return ptr.Of(string(e.Hostname))
-			case gw.URISubjectAltNameType:
-				return ptr.Of(string(e.URI))
-			}
-			return nil
-		})
+		tls.SubjectAltNames = backendTLSSubjectAltNames(s.Validation)
 		tls.CredentialName = getBackendTLSCredentialName(ctx, s.Validation, i.Namespace, conds, references)
 
 		// In ancestor status, we need to report for Service (for mesh) and for each relevant Gateway.
@@ -562,6 +568,7 @@ func BackendTLSPolicyCollection(
 			conds = maps.Clone(conds)
 			refo, err := references.LocalPolicyTargetRef(ctx, t.LocalPolicyTargetReference, i.Namespace)
 			var sectionName *string
+			var sectionErr error
 			if err == nil {
 				switch refType := refo.(type) {
 				case *v1.Service:
@@ -575,7 +582,7 @@ func BackendTLSPolicyCollection(
 							}
 						}
 						if !portExists {
-							err = fmt.Errorf("sectionName %q does not exist in Service %s/%s", *sectionName, refType.Namespace, refType.Name)
+							sectionErr = fmt.Errorf("sectionName %q does not exist in Service %s/%s", *sectionName, refType.Namespace, refType.Name)
 						}
 					}
 				case *networkingclient.ServiceEntry:
@@ -589,12 +596,30 @@ func BackendTLSPolicyCollection(
 							}
 						}
 						if !portExists {
-							err = fmt.Errorf("sectionName %q does not exist in ServiceEntry %s/%s", *sectionName, refType.Namespace, refType.Name)
+							sectionErr = fmt.Errorf("sectionName %q does not exist in ServiceEntry %s/%s", *sectionName, refType.Namespace, refType.Name)
 						}
 					}
 				default:
 					err = fmt.Errorf("unsupported reference kind: %v", t.Kind)
 				}
+			}
+			var target TypedNamespacedName
+			if err == nil {
+				target = TypedNamespacedName{
+					NamespacedName: types.NamespacedName{
+						Name:      string(t.Name),
+						Namespace: i.Namespace,
+					},
+					Kind: gvk.MustToKind(schematypes.GvkFromObject(refo.(controllers.Object))),
+				}
+				// Report status on the Gateways using the target, even if the sectionName does not resolve.
+				ancestorBackends := krt.Fetch(ctx, ancestors, krt.FilterKey(target.String()))
+				for _, gwl := range ancestorBackends {
+					for _, ab := range gwl.Objects {
+						uniqueGateways.Insert(ab.Gateway)
+					}
+				}
+				err = sectionErr
 			}
 			if err != nil {
 				conds[string(gw.PolicyConditionAccepted)].error = &ConfigError{
@@ -602,14 +627,7 @@ func BackendTLSPolicyCollection(
 					Message: "targetRefs invalid: " + err.Error(),
 				}
 			} else {
-				targetKind := gvk.MustToKind(schematypes.GvkFromObject(refo.(controllers.Object)))
-				target := TypedNamespacedName{
-					NamespacedName: types.NamespacedName{
-						Name:      string(t.Name),
-						Namespace: i.Namespace,
-					},
-					Kind: targetKind,
-				}
+				targetKind := target.Kind
 				var hosts []string
 				if targetKind == kind.Service {
 					hosts = []string{string(t.Name) + "." + i.Namespace + ".svc." + domainSuffix}
@@ -644,13 +662,6 @@ func BackendTLSPolicyCollection(
 						})
 					}
 				}
-
-				ancestorBackends := krt.Fetch(ctx, ancestors, krt.FilterKey(target.String()))
-				for _, gwl := range ancestorBackends {
-					for _, ab := range gwl.Objects {
-						uniqueGateways.Insert(ab.Gateway)
-					}
-				}
 			}
 			// We add a status for Service (for mesh), and for each Gateway
 			meshPR := gw.ParentReference{
@@ -664,9 +675,10 @@ func BackendTLSPolicyCollection(
 		gwl := slices.SortBy(uniqueGateways.UnsortedList(), types.NamespacedName.String)
 		for _, g := range gwl {
 			pr := gw.ParentReference{
-				Group: ptr.Of(gw.Group(gvk.KubernetesGateway.Group)),
-				Kind:  ptr.Of(gw.Kind(gvk.KubernetesGateway.Kind)),
-				Name:  gw.ObjectName(g.Name),
+				Group:     ptr.Of(gw.Group(gvk.KubernetesGateway.Group)),
+				Kind:      ptr.Of(gw.Kind(gvk.KubernetesGateway.Kind)),
+				Namespace: ptr.Of(gw.Namespace(g.Namespace)),
+				Name:      gw.ObjectName(g.Name),
 			}
 			ancestorStatus = append(ancestorStatus, setAncestorStatus(pr, status, i.Generation, conds, gw.GatewayController(features.ManagedGatewayController)))
 		}
