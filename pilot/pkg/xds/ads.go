@@ -256,6 +256,7 @@ func (s *DiscoveryServer) initConnection(node *core.Node, con *Connection, ident
 	con.SetID(connectionID(proxy.ID))
 	con.node = node
 	con.proxy = proxy
+	con.proxy.AuthenticatedClusterID = con.authClusterID
 	if proxy.IsZTunnel() && !features.EnableAmbient {
 		return fmt.Errorf("ztunnel requires PILOT_ENABLE_AMBIENT=true")
 	}
@@ -311,6 +312,7 @@ func (s *DiscoveryServer) initProxyMetadata(node *core.Node) (*model.Proxy, erro
 	// Update the config namespace associated with this proxy
 	proxy.ConfigNamespace = model.GetProxyConfigNamespace(proxy)
 	proxy.XdsNode = node
+	disableHBONEConnectWaitIfUnsupported(proxy, node)
 	return proxy, nil
 }
 
