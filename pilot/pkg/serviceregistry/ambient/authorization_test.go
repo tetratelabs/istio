@@ -1428,6 +1428,23 @@ func TestWaypointPolicyStatusCollection(t *testing.T) {
 			}, tc.expect, retry.Timeout(2*time.Second))
 		})
 	}
+
+	t.Run("root namespace change is reflected in existing statuses", func(t *testing.T) {
+		updated := mesh.DefaultMeshConfig()
+		updated.RootNamespace = "new-root"
+		meshConfigCol.Set(&MeshConfig{MeshConfig: updated})
+
+		assert.EventuallyEqual(t, func() *model.StatusMessage {
+			s := getStatus(wpsCollection, "gateway-class-ap-not-in-root-ns-pol", "other-ns")
+			if s == nil || len(s.Conditions) != 1 {
+				return nil
+			}
+			return s.Conditions[0].Status
+		}, &model.StatusMessage{
+			Reason:  model.WaypointPolicyReasonInvalid,
+			Message: "AuthorizationPolicy must be in the root namespace `new-root` when referencing a GatewayClass",
+		}, retry.Timeout(2*time.Second))
+	})
 }
 
 type TestWaypointPolicyStatusCollectionTestCase struct {
@@ -1495,6 +1512,65 @@ func TestConvertAuthorizationPolicyNilEntries(t *testing.T) {
 			want, wantStatus := convertAuthorizationPolicy(rootns, trustdomain.NewBundle(constants.DefaultClusterLocalDomain, nil), policy(tc.want...))
 			assert.Equal(t, got, want)
 			assert.Equal(t, gotStatus, wantStatus)
+		})
+	}
+}
+
+func TestConvertAuthorizationPolicyScope(t *testing.T) {
+	testCases := []struct {
+		name      string
+		namespace string
+		selector  *apiv1beta1.WorkloadSelector
+		want      security.Scope
+	}{
+		{
+			name:      "nil selector",
+			namespace: "ns",
+			selector:  nil,
+			want:      security.Scope_NAMESPACE,
+		},
+		{
+			name:      "empty selector",
+			namespace: "ns",
+			selector:  &apiv1beta1.WorkloadSelector{},
+			want:      security.Scope_NAMESPACE,
+		},
+		{
+			name:      "empty match labels",
+			namespace: "ns",
+			selector:  &apiv1beta1.WorkloadSelector{MatchLabels: map[string]string{}},
+			want:      security.Scope_NAMESPACE,
+		},
+		{
+			name:      "empty selector in root namespace",
+			namespace: rootns,
+			selector:  &apiv1beta1.WorkloadSelector{},
+			want:      security.Scope_GLOBAL,
+		},
+		{
+			name:      "match labels",
+			namespace: "ns",
+			selector:  &apiv1beta1.WorkloadSelector{MatchLabels: map[string]string{"app": "a"}},
+			want:      security.Scope_WORKLOAD_SELECTOR,
+		},
+		{
+			name:      "match labels in root namespace",
+			namespace: rootns,
+			selector:  &apiv1beta1.WorkloadSelector{MatchLabels: map[string]string{"app": "a"}},
+			want:      security.Scope_WORKLOAD_SELECTOR,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotStatus := convertAuthorizationPolicy(rootns, trustdomain.NewBundle(constants.DefaultClusterLocalDomain, nil), &securityclient.AuthorizationPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: tc.namespace},
+				Spec: v1beta1.AuthorizationPolicy{
+					Selector: tc.selector,
+					Action:   v1beta1.AuthorizationPolicy_DENY,
+				},
+			})
+			assert.Equal(t, gotStatus, nil)
+			assert.Equal(t, got.Scope, tc.want)
 		})
 	}
 }
