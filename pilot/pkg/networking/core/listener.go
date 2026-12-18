@@ -128,13 +128,8 @@ func (configgen *ConfigGeneratorImpl) BuildListeners(node *model.Proxy,
 	builder.patchListeners()
 	l := builder.getListeners()
 	if features.EnableHBONESend && !builder.node.IsWaypointProxy() {
-		class := istionetworking.ListenerClassSidecarOutbound
-		if node.Type == model.Router {
-			class = istionetworking.ListenerClassGateway
-		}
-		l = append(l, buildConnectOriginateListener(push, node, class))
+		l = append(l, buildConnectOriginateListener(push, node, model.OutboundListenerClass(node.Type)))
 	}
-
 	return l
 }
 
@@ -793,9 +788,7 @@ func buildSidecarOutboundTCPListenerOpts(opts outboundListenerOpts, virtualServi
 	out := make([]*filterChainOpts, 0)
 	var svcConfigs []*config.Config
 	if opts.service != nil {
-		// Do not filter namespace for now.
-		// TODO(https://github.com/istio/istio/issues/46146) we may need to, or something more sophisticated
-		svcConfigs = getConfigsForHost("", opts.service.Hostname, virtualServices)
+		svcConfigs = getConfigsForHost(opts.proxy.ConfigNamespace, opts.service, virtualServices)
 	} else {
 		svcConfigs = virtualServices
 	}
