@@ -17,13 +17,16 @@ package model
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model/test"
 	"istio.io/istio/pkg/monitoring/monitortest"
+	pkgtest "istio.io/istio/pkg/test"
 	"istio.io/istio/pkg/test/util/retry"
 )
 
@@ -860,4 +863,75 @@ func TestBuildLocalJwksFailsClosed(t *testing.T) {
 	if strings.Contains(jwksStr, `"d":`) || strings.Contains(jwksStr, `"p":`) || strings.Contains(jwksStr, `"q":`) {
 		t.Errorf("BuildLocalJwks() contains private key fields - security vulnerability! JWKS: %s", jwksStr)
 	}
+}
+
+func TestJwksBlockedIP(t *testing.T) {
+	// default behavior: loopback is blocked; private and public are allowed (private is opt-in
+	// via BLOCKED_CIDRS_IN_JWKS_URIS).
+	// TestMain disables the loopback block for the mock-server tests, so restore the default here.
+	pkgtest.SetForTest(t, &features.BlockLoopbackInJWKSURIs, true)
+	cases := []struct {
+		name    string
+		ip      string
+		blocked bool
+	}{
+		{"loopback blocked by default", "127.0.0.1", true},
+		{"loopback v6 blocked by default", "::1", true},
+		{"loopback v4-mapped v6 blocked by default", "::ffff:127.0.0.1", true},
+		{"private allowed by default", "10.0.0.1", false},
+		{"public allowed", "8.8.8.8", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := jwksBlockedIP(net.ParseIP(tc.ip)); (err != nil) != tc.blocked {
+				t.Errorf("jwksBlockedIP(%s) err=%v, blocked=%v", tc.ip, err, tc.blocked)
+			}
+		})
+	}
+
+	// operator-configured CIDR is additive to the loopback default.
+	t.Run("configured cidr", func(t *testing.T) {
+		_, cidr, _ := net.ParseCIDR("192.168.0.0/16")
+		pkgtest.SetForTest(t, &features.BlockedCIDRsInJWKURIs, []*net.IPNet{cidr})
+		if err := jwksBlockedIP(net.ParseIP("192.168.1.5")); err == nil {
+			t.Errorf("jwksBlockedIP(192.168.1.5) should be blocked by configured CIDR")
+		}
+	})
+
+	// the loopback block can be disabled by operators.
+	t.Run("loopback allowed when block disabled", func(t *testing.T) {
+		pkgtest.SetForTest(t, &features.BlockLoopbackInJWKSURIs, false)
+		if err := jwksBlockedIP(net.ParseIP("127.0.0.1")); err != nil {
+			t.Errorf("jwksBlockedIP(127.0.0.1) with BLOCK_LOOPBACK_IN_JWKS_URIS=false: %v", err)
+		}
+	})
+}
+
+// TestBlockedCIDRDialContextLoopback checks the block is wired into the dialer used for JWKS
+// fetches, with no BLOCKED_CIDRS_IN_JWKS_URIS configured.
+func TestBlockedCIDRDialContextLoopback(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	addr := l.Addr().String()
+
+	// TestMain disables the loopback block for the mock-server tests, so restore the default here.
+	pkgtest.SetForTest(t, &features.BlockLoopbackInJWKSURIs, true)
+	conn, err := blockedCIDRDialContext(context.Background(), "tcp", addr)
+	if err == nil {
+		conn.Close()
+		t.Fatalf("dial to loopback address %s should be blocked by default", addr)
+	}
+	if !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("dial to %s failed for an unexpected reason: %v", addr, err)
+	}
+
+	pkgtest.SetForTest(t, &features.BlockLoopbackInJWKSURIs, false)
+	conn, err = blockedCIDRDialContext(context.Background(), "tcp", addr)
+	if err != nil {
+		t.Fatalf("dial to %s with BLOCK_LOOPBACK_IN_JWKS_URIS=false: %v", addr, err)
+	}
+	conn.Close()
 }

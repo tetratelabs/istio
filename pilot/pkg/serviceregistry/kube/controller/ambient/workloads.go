@@ -1361,7 +1361,8 @@ func fetchPeerAuthentications(
 ) []*securityclient.PeerAuthentication {
 	return krt.Fetch(ctx, peerAuths, krt.FilterGeneric(func(a any) bool {
 		pol := a.(*securityclient.PeerAuthentication)
-		if pol.Namespace == meshCfg.GetRootNamespace() && pol.Spec.Selector == nil {
+		// An empty selector is mesh-wide, same as no selector
+		if pol.Namespace == meshCfg.GetRootNamespace() && len(pol.Spec.GetSelector().GetMatchLabels()) == 0 {
 			return true
 		}
 		if pol.Namespace != ns {

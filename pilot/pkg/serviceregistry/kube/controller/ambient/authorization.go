@@ -175,7 +175,7 @@ func convertedSelectorPeerAuthentications(rootNamespace string, configs []*secur
 				// Strict mesh or namespace policy
 				foundPermissive := false
 				for _, portMtls := range workloadSpec.PortLevelMtls {
-					if isMtlsModePermissive(portMtls) {
+					if isMtlsModePermissive(portMtls) || isMtlsModeDisable(portMtls) {
 						foundPermissive = true
 						break
 					}
@@ -240,7 +240,7 @@ func convertPeerAuthentication(rootNamespace string, cfg, nsCfg, rootCfg *securi
 
 	scope := security.Scope_WORKLOAD_SELECTOR
 	// violates case #1, #2, or #3
-	if cfg.Namespace == rootNamespace || pa.Selector == nil || len(pa.PortLevelMtls) == 0 {
+	if cfg.Namespace == rootNamespace || pa.Selector == nil || len(pa.Selector.MatchLabels) == 0 || len(pa.PortLevelMtls) == 0 {
 		log.Debugf("skipping PeerAuthentication %s/%s for ambient since it isn't a workload policy with port level mTLS", cfg.Namespace, cfg.Name)
 		return nil
 	}
@@ -311,9 +311,10 @@ func convertPeerAuthentication(rootNamespace string, cfg, nsCfg, rootCfg *securi
 				continue
 			}
 
-			if mode == v1beta1.PeerAuthentication_MutualTLS_UNSET && ((nsCfg != nil && !isMtlsModeStrict(nsCfg.Spec.Mtls)) ||
-				(nsCfg == nil && rootCfg != nil && !isMtlsModeStrict(rootCfg.Spec.Mtls)) ||
-				(nsCfg == nil && rootCfg == nil)) {
+			// An UNSET namespace policy inherits the mesh-wide mode, same resolution as the STRICT case above
+			if mode == v1beta1.PeerAuthentication_MutualTLS_UNSET &&
+				!((nsCfg != nil && isMtlsModeStrict(nsCfg.Spec.Mtls)) ||
+					((nsCfg == nil || isMtlsModeUnset(nsCfg.Spec.Mtls)) && rootCfg != nil && isMtlsModeStrict(rootCfg.Spec.Mtls))) {
 				// we don't care; log and continue
 				log.Debugf("skipping port %d/%s for PeerAuthentication %s/%s for ambient since it's not STRICT and the effective policy is not STRICT",
 					port, portMtlsMode, cfg.Namespace, cfg.Name)
@@ -407,7 +408,7 @@ func convertAuthorizationPolicy(
 	}
 
 	scope := security.Scope_WORKLOAD_SELECTOR
-	if pol.GetSelector() == nil {
+	if pol.GetSelector() == nil || len(pol.GetSelector().GetMatchLabels()) == 0 {
 		scope = security.Scope_NAMESPACE
 		// TODO: TDA
 		if rootns == obj.Namespace {
