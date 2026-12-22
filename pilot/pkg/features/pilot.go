@@ -344,6 +344,12 @@ var (
 	DisableShadowHostSuffix = env.Register("DISABLE_SHADOW_HOST_SUFFIX", true,
 		"If disabled, the shadow host suffix will be added to the hostnames of the mirrored requests.").Get()
 
+	// BlockLoopbackInJWKSURIs blocks jwksUri hosts that resolve to loopback. istiod fetches JWKS
+	// server-side, so a loopback jwksUri reaches endpoints that trust localhost callers, such as
+	// istiod's own debug endpoints on the monitoring port.
+	BlockLoopbackInJWKSURIs = env.Register("BLOCK_LOOPBACK_IN_JWKS_URIS", true,
+		"If true, jwksUri hosts that resolve to a loopback address are blocked.").Get()
+
 	BlockedCIDRsInJWKURIs = func() []*net.IPNet {
 		v := env.Register(
 			"BLOCKED_CIDRS_IN_JWKS_URIS",

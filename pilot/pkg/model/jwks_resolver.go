@@ -623,13 +623,13 @@ func (r *JwksResolver) Close() {
 	closeChan <- true
 }
 
-// blockedCIDRDialContext is a custom dialContext that blocks connections to IP addresses
-// in CIDR ranges using the dialer's Control callback, which receives the resolved
-// IP address for each connection attempt.
+// blockedCIDRDialContext is a custom dialContext that blocks connections to loopback addresses
+// and to IP addresses in configured CIDR ranges (see jwksBlockedIP) using the dialer's Control
+// callback, which receives the resolved IP address for each connection attempt.
 func blockedCIDRDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	dialer := &net.Dialer{}
 
-	if len(features.BlockedCIDRsInJWKURIs) > 0 {
+	if features.BlockLoopbackInJWKSURIs || len(features.BlockedCIDRsInJWKURIs) > 0 {
 		dialer.Control = func(network, address string, c syscall.RawConn) error {
 			host, _, err := net.SplitHostPort(address)
 			if err != nil {
@@ -639,17 +639,31 @@ func blockedCIDRDialContext(ctx context.Context, network, addr string) (net.Conn
 			if ip == nil {
 				return fmt.Errorf("unable to parse IP from resolved address %s", address)
 			}
-			for _, cidr := range features.BlockedCIDRsInJWKURIs {
-				if cidr.Contains(ip) {
-					return fmt.Errorf("connection to %s (resolved IP %s) blocked: IP is in blocked CIDR range %s",
-						addr, ip.String(), cidr.String())
-				}
+			if err := jwksBlockedIP(ip); err != nil {
+				return fmt.Errorf("connection to %s (resolved IP %s) blocked: %v", addr, ip.String(), err)
 			}
 			return nil
 		}
 	}
 
 	return dialer.DialContext(ctx, network, addr)
+}
+
+// jwksBlockedIP blocks loopback addresses, which have no legitimate use as a JWKS host: istiod
+// fetches JWKS server-side, so a loopback jwksUri reaches endpoints that trust localhost callers,
+// such as istiod's own debug endpoints on the monitoring port. Operator-configured ranges from
+// BlockedCIDRsInJWKURIs are additive. Loopback can be re-allowed with
+// BLOCK_LOOPBACK_IN_JWKS_URIS=false.
+func jwksBlockedIP(ip net.IP) error {
+	if features.BlockLoopbackInJWKSURIs && ip.IsLoopback() {
+		return errors.New("IP is a loopback address")
+	}
+	for _, cidr := range features.BlockedCIDRsInJWKURIs {
+		if cidr.Contains(ip) {
+			return fmt.Errorf("IP is in blocked CIDR range %s", cidr.String())
+		}
+	}
+	return nil
 }
 
 // validateJWKSFormat reports an error if body does not look like a JWKS: a JSON object with a
