@@ -28,6 +28,10 @@ import (
 	"istio.io/istio/pkg/backoff"
 )
 
+// maxWasmBinarySizeBytes is the largest Wasm binary accepted: 256MB, the same bound already
+// applied to the fetched and decompressed streams below.
+const maxWasmBinarySizeBytes = 1024 * 1024 * 256
+
 var (
 	// Referred to https://en.wikipedia.org/wiki/Tar_(computing)#UStar_format
 	tarMagicNumber = []byte{0x75, 0x73, 0x74, 0x61, 0x72}
@@ -152,6 +156,12 @@ func getFirstFileFromTar(b []byte) []byte {
 
 	h, err := tr.Next()
 	if err != nil {
+		return nil
+	}
+
+	// archive/tar only rejects a negative Size for regular files, so a header-only
+	// entry can declare any size. Bound it before it is used as an allocation size.
+	if h.Size < 0 || h.Size > maxWasmBinarySizeBytes {
 		return nil
 	}
 
